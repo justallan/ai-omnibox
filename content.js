@@ -61,6 +61,7 @@
     let tempClickAttempts = 0;
     let tempClickTime = 0;
     let isClearing = false;
+    let bareClear = null;
 
     function isVisible(el) {
         if (!el || !el.isConnected) return false;
@@ -181,8 +182,102 @@
         return null;
     }
 
+    function startBareClear(initialBox) {
+        // Bare launch (`gem` / `ge`): clear any leftover or late-restored draft as
+        // early as possible, cancelling immediately on the first trusted user input.
+        let stopped = false;
+        let activeBox = initialBox;
+        let needsRecheck = false;
+        let retryId = null;
+        let windowTimeoutId = null;
+
+        const isAborted = () => stopped;
+
+        const resolveBox = () => {
+            if (activeBox && activeBox.isConnected && isVisible(activeBox)) {
+                return activeBox;
+            }
+            const nextBox = findInputBox();
+            if (nextBox) {
+                activeBox = nextBox;
+                if (!document.activeElement || document.activeElement === document.body) {
+                    activeBox.focus();
+                }
+            }
+            return activeBox && activeBox.isConnected && isVisible(activeBox) ? activeBox : null;
+        };
+
+        const attemptClear = (fromMutation = false) => {
+            if (stopped) return;
+            if (isClearing) {
+                if (fromMutation) needsRecheck = true;
+                return;
+            }
+            const box = resolveBox();
+            if (!box || !hasText(box)) return;
+
+            clearInputBox(box, isAborted, () => {
+                if (stopped) return;
+                if (needsRecheck) {
+                    needsRecheck = false;
+                    setTimeout(attemptClear, 0);
+                }
+            });
+        };
+
+        const draftObserver = new MutationObserver((mutations) => {
+            if (stopped) return;
+            const boxTouched =
+                !activeBox ||
+                !activeBox.isConnected ||
+                mutations.some((m) => activeBox.contains(m.target));
+            if (!boxTouched) return;
+            attemptClear(true);
+        });
+
+        const stopWatching = () => {
+            if (stopped) return;
+            stopped = true;
+            draftObserver.disconnect();
+            if (retryId) clearInterval(retryId);
+            if (windowTimeoutId) clearTimeout(windowTimeoutId);
+            for (const evt of USER_INPUT_EVENTS) {
+                document.removeEventListener(evt, onUserInput, true);
+            }
+        };
+        const onUserInput = (e) => {
+            if (e.isTrusted) stopWatching();
+        };
+
+        for (const evt of USER_INPUT_EVENTS) {
+            document.addEventListener(evt, onUserInput, true);
+        }
+        draftObserver.observe(document.body, {
+            childList: true,
+            subtree: true,
+            characterData: true
+        });
+
+        attemptClear();
+        retryId = setInterval(attemptClear, BARE_CLEAR_RETRY_MS);
+        windowTimeoutId = setTimeout(stopWatching, BARE_CLEAR_WINDOW_MS);
+
+        return { attemptClear };
+    }
+
     function fillAndSubmitGeminiInput() {
         if (hasInjected) return true;
+
+        // Bare `ge` doesn't submit anything and shares the same prompt box, so clear
+        // any leftover draft as soon as the box mounts instead of waiting for temp chat.
+        if (isTempModeRequested && !hasToggledTemp && !promptText && !bareClear) {
+            const earlyBox = findInputBox();
+            if (earlyBox) {
+                earlyBox.focus();
+                bareClear = startBareClear(earlyBox);
+            }
+        }
+
         if (isWaitingForUI) return false;
 
         // --- TEMPORARY CHAT TOGGLE (click as early as possible, before input box) ---
@@ -271,85 +366,10 @@
                     }
                 }, 150);
             }, 125);
+        } else if (bareClear) {
+            bareClear.attemptClear();
         } else {
-            // Bare launch (`gem` / `ge`): clear any leftover or late-restored draft as
-            // early as possible, cancelling immediately on the first trusted user input.
-            let stopped = false;
-            let activeBox = targetBox;
-            let needsRecheck = false;
-            let retryId = null;
-            let windowTimeoutId = null;
-
-            const isAborted = () => stopped;
-
-            const resolveBox = () => {
-                if (activeBox && activeBox.isConnected && isVisible(activeBox)) {
-                    return activeBox;
-                }
-                const nextBox = findInputBox();
-                if (nextBox) {
-                    activeBox = nextBox;
-                    if (!document.activeElement || document.activeElement === document.body) {
-                        activeBox.focus();
-                    }
-                }
-                return activeBox && activeBox.isConnected && isVisible(activeBox) ? activeBox : null;
-            };
-
-            const attemptClear = (fromMutation = false) => {
-                if (stopped) return;
-                if (isClearing) {
-                    if (fromMutation) needsRecheck = true;
-                    return;
-                }
-                const box = resolveBox();
-                if (!box || !hasText(box)) return;
-
-                clearInputBox(box, isAborted, () => {
-                    if (stopped) return;
-                    if (needsRecheck) {
-                        needsRecheck = false;
-                        setTimeout(attemptClear, 0);
-                    }
-                });
-            };
-
-            const draftObserver = new MutationObserver((mutations) => {
-                if (stopped) return;
-                const boxTouched =
-                    !activeBox ||
-                    !activeBox.isConnected ||
-                    mutations.some((m) => activeBox.contains(m.target));
-                if (!boxTouched) return;
-                attemptClear(true);
-            });
-
-            const stopWatching = () => {
-                if (stopped) return;
-                stopped = true;
-                draftObserver.disconnect();
-                if (retryId) clearInterval(retryId);
-                if (windowTimeoutId) clearTimeout(windowTimeoutId);
-                for (const evt of USER_INPUT_EVENTS) {
-                    document.removeEventListener(evt, onUserInput, true);
-                }
-            };
-            const onUserInput = (e) => {
-                if (e.isTrusted) stopWatching();
-            };
-
-            for (const evt of USER_INPUT_EVENTS) {
-                document.addEventListener(evt, onUserInput, true);
-            }
-            draftObserver.observe(document.body, {
-                childList: true,
-                subtree: true,
-                characterData: true
-            });
-
-            attemptClear();
-            retryId = setInterval(attemptClear, BARE_CLEAR_RETRY_MS);
-            windowTimeoutId = setTimeout(stopWatching, BARE_CLEAR_WINDOW_MS);
+            bareClear = startBareClear(targetBox);
         }
 
         return true;
