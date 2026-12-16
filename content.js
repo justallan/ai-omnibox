@@ -8,122 +8,189 @@
     const PARAM_TEMP_CHAT = 'temp';
     const PARAM_PROMPT_1 = 'prompt';
     const PARAM_PROMPT_2 = 'q';
-    const UI_REBUILD_DELAY = 600;
+    const UI_REBUILD_DELAY = 300;
     // =========================================================================
 
+    // Capture URL params immediately before Gemini's router can strip them.
     const params = new URLSearchParams(window.location.search);
     let promptText = params.get(PARAM_PROMPT_1) || params.get(PARAM_PROMPT_2);
-    const isTempModeRequested = params.has(PARAM_TEMP_CHAT) && params.get(PARAM_TEMP_CHAT) !== 'false' && params.get(PARAM_TEMP_CHAT) !== '0';
+    const tempParam = params.get(PARAM_TEMP_CHAT);
+    const isTempModeRequested =
+        params.has(PARAM_TEMP_CHAT) &&
+        tempParam !== null &&
+        tempParam.toLowerCase() !== 'false' &&
+        tempParam !== '0';
 
-    // --- NEW LOGIC: IGNORE SEARCH ENGINE KEYWORDS ---
-    // If the captured text is just your shortcut, clear it so we don't type it.
-    if (promptText) {
-        const textLower = promptText.trim().toLowerCase();
-        if (textLower === 'ge' || textLower === 'gem') {
+    // Ignore bare search-engine keywords (`ge` / `gem`) so we just focus input.
+    if (promptText !== null) {
+        const trimmed = promptText.trim();
+        const textLower = trimmed.toLowerCase();
+        if (!trimmed || textLower === 'ge' || textLower === 'gem') {
             promptText = null;
         }
     }
 
+    const TEMP_SELECTORS = [
+        'button[data-test-id="temp-chat-button"]',
+        '[data-test-id="temp-chat-button-container"] button',
+        'button[aria-label*="temporary" i]',
+        'mat-icon[data-mat-icon-name="gemini_chat_temp"]'
+    ];
+
     let hasInjected = false;
     let hasToggledTemp = false;
     let isWaitingForUI = false;
+    let hasTriedSidebar = false;
+    let editorFirstSeen = 0;
+    let tempClickAttempts = 0;
+
+    function isVisible(el) {
+        if (!el || !el.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.right > 0;
+    }
+
+    function findTempButton() {
+        for (const selector of TEMP_SELECTORS) {
+            const match = document.querySelector(selector);
+            if (!match) continue;
+            const btn = match.closest('button') || match;
+            if (isVisible(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                return btn;
+            }
+        }
+        return null;
+    }
+
+    function isTempActive(tempBtn) {
+        if (tempBtn && tempBtn.getAttribute('aria-pressed') === 'true') {
+            return true;
+        }
+        return Boolean(document.querySelector('[data-test-id="temporary-chat-zero-state"]'));
+    }
+
+    function findInputBox() {
+        return (
+            document.querySelector('[data-test-id="prompt-input"][contenteditable="true"]') ||
+            document.querySelector('[contenteditable="true"][role="textbox"]') ||
+            document.querySelector('[contenteditable="true"]')
+        );
+    }
 
     function fillAndSubmitGeminiInput() {
         if (hasInjected) return true;
         if (isWaitingForUI) return false;
 
+        const targetBox = findInputBox();
+        if (!targetBox) return false;
+        if (!editorFirstSeen) editorFirstSeen = Date.now();
+
         // --- TEMPORARY CHAT TOGGLE ---
         if (isTempModeRequested && !hasToggledTemp) {
-            const tempSelectors = [
-                '[data-test-id="temp-chat-button-container"] button',
-                'mat-icon[data-mat-icon-name="gemini_chat_temp"]',
-                'button[aria-label*="Temporary"]'
-            ];
+            const tempBtn = findTempButton();
 
-            let targetButton = null;
-            for (const selector of tempSelectors) {
-                targetButton = document.querySelector(selector);
-                if (targetButton) break;
-            }
-
-            if (targetButton) {
-                const clickableElement = targetButton.closest('button') || targetButton;
-                clickableElement.click();
-
+            if (isTempActive(tempBtn)) {
                 hasToggledTemp = true;
+            } else if (tempBtn) {
+                if (tempClickAttempts >= 2) return false;
+                tempClickAttempts++;
+                tempBtn.click();
                 isWaitingForUI = true;
 
                 setTimeout(() => {
                     isWaitingForUI = false;
+                    // Confirm toggle took effect (or fallback if no aria-pressed attr).
+                    const currentBtn = findTempButton();
+                    if (isTempActive(currentBtn) || (currentBtn && currentBtn.getAttribute('aria-pressed') === null)) {
+                        hasToggledTemp = true;
+                    }
                     fillAndSubmitGeminiInput();
                 }, UI_REBUILD_DELAY);
 
                 return false;
+            } else {
+                // On narrow viewports where the temp button is inside a collapsed sidebar.
+                if (!hasTriedSidebar && Date.now() - editorFirstSeen >= 400) {
+                    const menuBtn = document.querySelector(
+                        '[data-test-id="side-nav-menu-button"] button, button[aria-label*="Main menu" i]'
+                    );
+                    if (menuBtn && isVisible(menuBtn)) {
+                        hasTriedSidebar = true;
+                        isWaitingForUI = true;
+                        menuBtn.click();
+                        setTimeout(() => {
+                            isWaitingForUI = false;
+                            fillAndSubmitGeminiInput();
+                        }, UI_REBUILD_DELAY);
+                    }
+                }
+                return false;
             }
-            return false;
         }
 
         // --- INPUT FOCUS AND INJECTION ---
-        const inputBoxes = document.querySelectorAll('[contenteditable="true"]');
-        let targetBox = null;
+        hasInjected = true;
+        targetBox.focus();
 
-        for (const box of inputBoxes) {
-            if (box.getAttribute('role') === 'textbox') {
-                targetBox = box;
-                break;
-            }
-        }
+        if (promptText) {
+            document.execCommand('selectAll', false, null);
+            document.execCommand('insertText', false, promptText);
+            targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
 
-        if (!targetBox && inputBoxes.length > 0) {
-            targetBox = inputBoxes[0];
-        }
-
-        if (targetBox) {
-            hasInjected = true;
-
-            // Always focus the box so the user can start typing immediately
-            targetBox.focus();
-
-            // --- NEW LOGIC: ONLY TYPE IF WE HAVE A REAL PROMPT ---
-            if (promptText) {
-                document.execCommand('selectAll', false, null);
-                document.execCommand('insertText', false, promptText);
-                targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+            setTimeout(() => {
+                const keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                targetBox.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
+                targetBox.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
 
                 setTimeout(() => {
-                    const keyOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-                    targetBox.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-                    targetBox.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-
-                    setTimeout(() => {
-                        const sendButton = document.querySelector('button[aria-label*="Send"], button[aria-label*="send"], button[aria-label*="Submit"]');
-                        if (sendButton && !sendButton.disabled) {
-                            sendButton.click();
-                        }
-                    }, 100);
-                }, 125);
-            }
-            return true;
+                    if (!(targetBox.textContent || '').trim()) return;
+                    const sendButton = document.querySelector(
+                        'button[data-test-id*="send"], button[aria-label*="send" i], button[aria-label*="submit" i]'
+                    );
+                    if (sendButton && !sendButton.disabled && sendButton.getAttribute('aria-disabled') !== 'true') {
+                        sendButton.click();
+                    }
+                }, 150);
+            }, 125);
         }
-        return false;
+
+        return true;
     }
 
-    const observer = new MutationObserver((mutations, obs) => {
+    function start() {
+        if (!document.body) return;
+
+        let intervalId = null;
+        const observer = new MutationObserver(() => {
+            if (fillAndSubmitGeminiInput()) {
+                observer.disconnect();
+                if (intervalId) clearInterval(intervalId);
+            }
+        });
+
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true
+        });
+
+        let attempts = 0;
+        intervalId = setInterval(() => {
+            attempts++;
+            if (fillAndSubmitGeminiInput() || attempts > 20) {
+                clearInterval(intervalId);
+                observer.disconnect();
+            }
+        }, 500);
+
         if (fillAndSubmitGeminiInput()) {
-            obs.disconnect();
-        }
-    });
-
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true
-    });
-
-    let attempts = 0;
-    const intervalId = setInterval(() => {
-        attempts++;
-        if (fillAndSubmitGeminiInput() || attempts > 20) {
+            observer.disconnect();
             clearInterval(intervalId);
         }
-    }, 500);
+    }
+
+    if (document.body) {
+        start();
+    } else {
+        document.addEventListener('DOMContentLoaded', start, { once: true });
+    }
 })();
