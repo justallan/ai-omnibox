@@ -8,7 +8,9 @@
     const PARAM_TEMP_CHAT = 'temp';
     const PARAM_PROMPT_1 = 'prompt';
     const PARAM_PROMPT_2 = 'q';
-    const UI_REBUILD_DELAY = 300;
+    const TEMP_SETTLE_DELAY = 80;
+    const TEMP_RETRY_DELAY = 350;
+    const BARE_CLEAR_WINDOW_MS = 1200;
     // =========================================================================
 
     // Capture URL params immediately before Gemini's router can strip them.
@@ -20,8 +22,14 @@
         tempParam !== null &&
         tempParam.toLowerCase() !== 'false' &&
         tempParam !== '0';
+    const isExtensionLaunch =
+        params.has(PARAM_PROMPT_1) ||
+        params.has(PARAM_PROMPT_2) ||
+        params.has(PARAM_TEMP_CHAT);
 
-    // Ignore bare search-engine keywords (`ge` / `gem`) so we just focus input.
+    if (!isExtensionLaunch) return;
+
+    // Ignore bare search-engine keywords (`ge` / `gem`) so we just clear & focus input.
     if (promptText !== null) {
         const trimmed = promptText.trim();
         const textLower = trimmed.toLowerCase();
@@ -41,13 +49,80 @@
     let hasToggledTemp = false;
     let isWaitingForUI = false;
     let hasTriedSidebar = false;
-    let editorFirstSeen = 0;
+    let startTime = 0;
     let tempClickAttempts = 0;
+    let tempClickTime = 0;
+    let isClearing = false;
 
     function isVisible(el) {
         if (!el || !el.isConnected) return false;
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && rect.right > 0;
+    }
+
+    function hasText(el) {
+        return ('value' in el ? el.value : el.textContent || '').trim().length > 0;
+    }
+
+    function clearInputBox(targetBox) {
+        if (isClearing || !targetBox || !targetBox.isConnected || !hasText(targetBox)) return;
+
+        targetBox.focus();
+        if ('value' in targetBox) {
+            targetBox.value = '';
+            targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+            targetBox.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+            return;
+        }
+
+        // Gemini's Lexical editor clears its internal state via Ctrl/Cmd+A + Backspace.
+        // Dispatching Backspace synchronously first avoids painting a selection highlight;
+        // 0ms and 25ms fallbacks handle async command batching without losing reliability.
+        isClearing = true;
+        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || '');
+        const sendBackspace = () => {
+            if (!targetBox.isConnected || !hasText(targetBox)) return false;
+            targetBox.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Backspace',
+                code: 'Backspace',
+                keyCode: 8,
+                which: 8,
+                bubbles: true,
+                cancelable: true
+            }));
+            targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+            targetBox.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+            return true;
+        };
+
+        targetBox.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'a',
+            code: 'KeyA',
+            keyCode: 65,
+            which: 65,
+            ctrlKey: !isMac,
+            metaKey: isMac,
+            bubbles: true,
+            cancelable: true
+        }));
+        sendBackspace();
+
+        if (!hasText(targetBox)) {
+            isClearing = false;
+            return;
+        }
+
+        setTimeout(() => {
+            sendBackspace();
+            if (!hasText(targetBox)) {
+                isClearing = false;
+                return;
+            }
+            setTimeout(() => {
+                sendBackspace();
+                isClearing = false;
+            }, 25);
+        }, 0);
     }
 
     function findTempButton() {
@@ -73,7 +148,8 @@
         return (
             document.querySelector('[data-test-id="prompt-input"][contenteditable="true"]') ||
             document.querySelector('[contenteditable="true"][role="textbox"]') ||
-            document.querySelector('[contenteditable="true"]')
+            document.querySelector('[contenteditable="true"]') ||
+            document.querySelector('textarea')
         );
     }
 
@@ -81,36 +157,48 @@
         if (hasInjected) return true;
         if (isWaitingForUI) return false;
 
-        const targetBox = findInputBox();
-        if (!targetBox) return false;
-        if (!editorFirstSeen) editorFirstSeen = Date.now();
-
-        // --- TEMPORARY CHAT TOGGLE ---
+        // --- TEMPORARY CHAT TOGGLE (click as early as possible, before input box) ---
         if (isTempModeRequested && !hasToggledTemp) {
             const tempBtn = findTempButton();
 
             if (isTempActive(tempBtn)) {
                 hasToggledTemp = true;
+                if (tempClickAttempts > 0) {
+                    isWaitingForUI = true;
+                    setTimeout(() => {
+                        isWaitingForUI = false;
+                        fillAndSubmitGeminiInput();
+                    }, TEMP_SETTLE_DELAY);
+                    return false;
+                }
             } else if (tempBtn) {
-                if (tempClickAttempts >= 2) return false;
-                tempClickAttempts++;
-                tempBtn.click();
-                isWaitingForUI = true;
+                const elapsed = tempClickTime ? Date.now() - tempClickTime : 0;
+                const hasAriaPressed = tempBtn.getAttribute('aria-pressed') !== null;
 
-                setTimeout(() => {
-                    isWaitingForUI = false;
-                    // Confirm toggle took effect (or fallback if no aria-pressed attr).
-                    const currentBtn = findTempButton();
-                    if (isTempActive(currentBtn) || (currentBtn && currentBtn.getAttribute('aria-pressed') === null)) {
-                        hasToggledTemp = true;
-                    }
-                    fillAndSubmitGeminiInput();
-                }, UI_REBUILD_DELAY);
+                if (tempClickAttempts === 0) {
+                    tempClickAttempts = 1;
+                    tempClickTime = Date.now();
+                    tempBtn.click();
+                    return false;
+                }
 
-                return false;
+                // Retry once if the initial click fired before hydration bound its handler.
+                if (tempClickAttempts === 1 && hasAriaPressed && elapsed >= TEMP_RETRY_DELAY) {
+                    tempClickAttempts = 2;
+                    tempClickTime = Date.now();
+                    tempBtn.click();
+                    return false;
+                }
+
+                // Legacy fallback when the button exposes no aria-pressed state.
+                if (!hasAriaPressed && elapsed >= TEMP_RETRY_DELAY) {
+                    hasToggledTemp = true;
+                } else {
+                    return false;
+                }
             } else {
                 // On narrow viewports where the temp button is inside a collapsed sidebar.
-                if (!hasTriedSidebar && Date.now() - editorFirstSeen >= 400) {
+                if (!hasTriedSidebar && Date.now() - startTime >= 450) {
                     const menuBtn = document.querySelector(
                         '[data-test-id="side-nav-menu-button"] button, button[aria-label*="Main menu" i]'
                     );
@@ -121,14 +209,17 @@
                         setTimeout(() => {
                             isWaitingForUI = false;
                             fillAndSubmitGeminiInput();
-                        }, UI_REBUILD_DELAY);
+                        }, TEMP_RETRY_DELAY);
                     }
                 }
                 return false;
             }
         }
 
-        // --- INPUT FOCUS AND INJECTION ---
+        const targetBox = findInputBox();
+        if (!targetBox) return false;
+
+        // --- INPUT FOCUS, DIRECT REPLACE (QUERIES), OR REACTIVE CLEAR (BARE) ---
         hasInjected = true;
         targetBox.focus();
 
@@ -143,7 +234,7 @@
                 targetBox.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
 
                 setTimeout(() => {
-                    if (!(targetBox.textContent || '').trim()) return;
+                    if (!hasText(targetBox)) return;
                     const sendButton = document.querySelector(
                         'button[data-test-id*="send"], button[aria-label*="send" i], button[aria-label*="submit" i]'
                     );
@@ -152,6 +243,40 @@
                     }
                 }, 150);
             }, 125);
+        } else {
+            // Bare launch (`gem` / `ge`): reactively clear any restored draft the moment
+            // it mutates into the prompt box, stopping immediately on trusted user input.
+            let stopped = false;
+            const draftObserver = new MutationObserver(() => {
+                if (stopped || isClearing) return;
+                const box = targetBox.isConnected ? targetBox : findInputBox();
+                if (box && hasText(box)) {
+                    clearInputBox(box);
+                    box.focus();
+                }
+            });
+
+            const stopWatching = () => {
+                if (stopped) return;
+                stopped = true;
+                draftObserver.disconnect();
+                document.removeEventListener('keydown', onUserInput, true);
+                document.removeEventListener('paste', onUserInput, true);
+            };
+            const onUserInput = (e) => {
+                if (e.isTrusted) stopWatching();
+            };
+
+            document.addEventListener('keydown', onUserInput, true);
+            document.addEventListener('paste', onUserInput, true);
+            draftObserver.observe(targetBox.parentElement || targetBox, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
+
+            clearInputBox(targetBox);
+            setTimeout(stopWatching, BARE_CLEAR_WINDOW_MS);
         }
 
         return true;
@@ -159,6 +284,7 @@
 
     function start() {
         if (!document.body) return;
+        startTime = Date.now();
 
         let intervalId = null;
         const observer = new MutationObserver(() => {
@@ -170,17 +296,19 @@
 
         observer.observe(document.body, {
             childList: true,
-            subtree: true
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['aria-pressed']
         });
 
         let attempts = 0;
         intervalId = setInterval(() => {
             attempts++;
-            if (fillAndSubmitGeminiInput() || attempts > 20) {
+            if (fillAndSubmitGeminiInput() || attempts > 30) {
                 clearInterval(intervalId);
                 observer.disconnect();
             }
-        }, 500);
+        }, 300);
 
         if (fillAndSubmitGeminiInput()) {
             observer.disconnect();
