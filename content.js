@@ -10,7 +10,8 @@
     const PARAM_PROMPT_2 = 'q';
     const TEMP_SETTLE_DELAY = 80;
     const TEMP_RETRY_DELAY = 350;
-    const BARE_CLEAR_WINDOW_MS = 1200;
+    const BARE_CLEAR_WINDOW_MS = 3500;
+    const BARE_CLEAR_RETRY_MS = 120;
     // =========================================================================
 
     // Capture URL params immediately before Gemini's router can strip them.
@@ -44,6 +45,13 @@
         'button[aria-label*="temporary" i]',
         'mat-icon[data-mat-icon-name="gemini_chat_temp"]'
     ];
+    const INPUT_SELECTORS = [
+        '[data-test-id="prompt-input"][contenteditable="true"]',
+        '[contenteditable="true"][role="textbox"]',
+        '[contenteditable="true"]',
+        'textarea'
+    ];
+    const USER_INPUT_EVENTS = ['keydown', 'paste', 'beforeinput', 'compositionstart'];
 
     let hasInjected = false;
     let hasToggledTemp = false;
@@ -61,18 +69,22 @@
     }
 
     function hasText(el) {
-        return ('value' in el ? el.value : el.textContent || '').trim().length > 0;
+        if (!el) return false;
+        const text = 'value' in el ? el.value : el.textContent || '';
+        return text.replace(/[\u200B\uFEFF]/g, '').trim().length > 0;
     }
 
-    function clearInputBox(targetBox) {
-        if (isClearing || !targetBox || !targetBox.isConnected || !hasText(targetBox)) return;
+    function clearInputBox(targetBox, shouldAbort, onDone) {
+        if (isClearing || !targetBox || !targetBox.isConnected || !hasText(targetBox)) return false;
+        if (shouldAbort && shouldAbort()) return false;
 
         targetBox.focus();
         if ('value' in targetBox) {
             targetBox.value = '';
             targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
             targetBox.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
-            return;
+            if (onDone) onDone();
+            return true;
         }
 
         // Gemini's Lexical editor clears its internal state via Ctrl/Cmd+A + Backspace.
@@ -80,8 +92,29 @@
         // 0ms and 25ms fallbacks handle async command batching without losing reliability.
         isClearing = true;
         const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || '');
+        const finish = () => {
+            isClearing = false;
+            if (onDone) onDone();
+        };
+        const canClear = () =>
+            targetBox.isConnected && hasText(targetBox) && !(shouldAbort && shouldAbort());
+        const sendSelectAll = () => {
+            if (!canClear()) return false;
+            targetBox.focus();
+            targetBox.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'a',
+                code: 'KeyA',
+                keyCode: 65,
+                which: 65,
+                ctrlKey: !isMac,
+                metaKey: isMac,
+                bubbles: true,
+                cancelable: true
+            }));
+            return true;
+        };
         const sendBackspace = () => {
-            if (!targetBox.isConnected || !hasText(targetBox)) return false;
+            if (!canClear()) return false;
             targetBox.dispatchEvent(new KeyboardEvent('keydown', {
                 key: 'Backspace',
                 code: 'Backspace',
@@ -95,34 +128,27 @@
             return true;
         };
 
-        targetBox.dispatchEvent(new KeyboardEvent('keydown', {
-            key: 'a',
-            code: 'KeyA',
-            keyCode: 65,
-            which: 65,
-            ctrlKey: !isMac,
-            metaKey: isMac,
-            bubbles: true,
-            cancelable: true
-        }));
+        sendSelectAll();
         sendBackspace();
 
-        if (!hasText(targetBox)) {
-            isClearing = false;
-            return;
+        if (!canClear()) {
+            finish();
+            return true;
         }
 
         setTimeout(() => {
             sendBackspace();
-            if (!hasText(targetBox)) {
-                isClearing = false;
+            if (!canClear()) {
+                finish();
                 return;
             }
             setTimeout(() => {
-                sendBackspace();
-                isClearing = false;
+                if (sendSelectAll()) sendBackspace();
+                finish();
             }, 25);
         }, 0);
+
+        return true;
     }
 
     function findTempButton() {
@@ -145,12 +171,14 @@
     }
 
     function findInputBox() {
-        return (
-            document.querySelector('[data-test-id="prompt-input"][contenteditable="true"]') ||
-            document.querySelector('[contenteditable="true"][role="textbox"]') ||
-            document.querySelector('[contenteditable="true"]') ||
-            document.querySelector('textarea')
-        );
+        for (const selector of INPUT_SELECTORS) {
+            for (const el of document.querySelectorAll(selector)) {
+                if (!el.hidden && el.getAttribute('aria-hidden') !== 'true' && isVisible(el)) {
+                    return el;
+                }
+            }
+        }
+        return null;
     }
 
     function fillAndSubmitGeminiInput() {
@@ -244,39 +272,84 @@
                 }, 150);
             }, 125);
         } else {
-            // Bare launch (`gem` / `ge`): reactively clear any restored draft the moment
-            // it mutates into the prompt box, stopping immediately on trusted user input.
+            // Bare launch (`gem` / `ge`): clear any leftover or late-restored draft as
+            // early as possible, cancelling immediately on the first trusted user input.
             let stopped = false;
-            const draftObserver = new MutationObserver(() => {
-                if (stopped || isClearing) return;
-                const box = targetBox.isConnected ? targetBox : findInputBox();
-                if (box && hasText(box)) {
-                    clearInputBox(box);
-                    box.focus();
+            let activeBox = targetBox;
+            let needsRecheck = false;
+            let retryId = null;
+            let windowTimeoutId = null;
+
+            const isAborted = () => stopped;
+
+            const resolveBox = () => {
+                if (activeBox && activeBox.isConnected && isVisible(activeBox)) {
+                    return activeBox;
                 }
+                const nextBox = findInputBox();
+                if (nextBox) {
+                    activeBox = nextBox;
+                    if (!document.activeElement || document.activeElement === document.body) {
+                        activeBox.focus();
+                    }
+                }
+                return activeBox && activeBox.isConnected && isVisible(activeBox) ? activeBox : null;
+            };
+
+            const attemptClear = (fromMutation = false) => {
+                if (stopped) return;
+                if (isClearing) {
+                    if (fromMutation) needsRecheck = true;
+                    return;
+                }
+                const box = resolveBox();
+                if (!box || !hasText(box)) return;
+
+                clearInputBox(box, isAborted, () => {
+                    if (stopped) return;
+                    if (needsRecheck) {
+                        needsRecheck = false;
+                        setTimeout(attemptClear, 0);
+                    }
+                });
+            };
+
+            const draftObserver = new MutationObserver((mutations) => {
+                if (stopped) return;
+                const boxTouched =
+                    !activeBox ||
+                    !activeBox.isConnected ||
+                    mutations.some((m) => activeBox.contains(m.target));
+                if (!boxTouched) return;
+                attemptClear(true);
             });
 
             const stopWatching = () => {
                 if (stopped) return;
                 stopped = true;
                 draftObserver.disconnect();
-                document.removeEventListener('keydown', onUserInput, true);
-                document.removeEventListener('paste', onUserInput, true);
+                if (retryId) clearInterval(retryId);
+                if (windowTimeoutId) clearTimeout(windowTimeoutId);
+                for (const evt of USER_INPUT_EVENTS) {
+                    document.removeEventListener(evt, onUserInput, true);
+                }
             };
             const onUserInput = (e) => {
                 if (e.isTrusted) stopWatching();
             };
 
-            document.addEventListener('keydown', onUserInput, true);
-            document.addEventListener('paste', onUserInput, true);
-            draftObserver.observe(targetBox.parentElement || targetBox, {
+            for (const evt of USER_INPUT_EVENTS) {
+                document.addEventListener(evt, onUserInput, true);
+            }
+            draftObserver.observe(document.body, {
                 childList: true,
                 subtree: true,
                 characterData: true
             });
 
-            clearInputBox(targetBox);
-            setTimeout(stopWatching, BARE_CLEAR_WINDOW_MS);
+            attemptClear();
+            retryId = setInterval(attemptClear, BARE_CLEAR_RETRY_MS);
+            windowTimeoutId = setTimeout(stopWatching, BARE_CLEAR_WINDOW_MS);
         }
 
         return true;
