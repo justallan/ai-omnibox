@@ -20,7 +20,7 @@ Configured in browser custom search engines:
 - `content.js` — Single vanilla JS IIFE handling URL param capture, temporary chat activation, prompt injection/clearing, and submission.
 - `icons/` — Extension icons (`16`–`128`px).
 - `README.md` — User-facing setup instructions.
-- `Roadmap.md` — Planned future work (expanding to ChatGPT/Claude/others, daily automated breakage checks + notifications).
+- `ROADMAP.md` — Project roadmap (maintained separately).
 
 ## Hard-Won Gemini DOM & Behavior Gotchas
 
