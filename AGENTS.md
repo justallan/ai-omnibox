@@ -20,6 +20,7 @@ Configured in browser custom search engines:
 - `content.js` — Single vanilla JS IIFE handling URL param capture (`aio`, `q`/`prompt`, `temp`), temporary chat activation, prompt injection/clearing, and submission. (When adding more providers like Claude/ChatGPT, split into separate per-provider content script files.)
 - `popup.html` / `popup.js` — Toolbar popup displaying setup instructions and one-click copyable shortcut URLs (no inline `<script>` for MV3 CSP compliance).
 - `icons/` — Extension icons (`16`–`128`px).
+- `scripts/package.sh` — Packages an explicit allowlist of runtime files into `dist/ai-omnibox-v<version>.zip` (gitignored via `.gitignore`), using relative paths from the repo root. Update its `FILES` array when adding new runtime files (e.g., per-provider content scripts).
 - `README.md` — User-facing setup instructions and roadmap.
 - `LICENSE` — MIT license.
 
