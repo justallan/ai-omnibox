@@ -5,6 +5,8 @@
     // =========================================================================
     // USER CONFIGURABLE PARAMETERS
     // =========================================================================
+    // Require `&aio=1` so external links with `?q=` or `?prompt=` don't accidentally auto-submit.
+    const PARAM_TRIGGER = 'aio';
     const PARAM_TEMP_CHAT = 'temp';
     const PARAM_PROMPT_1 = 'prompt';
     const PARAM_PROMPT_2 = 'q';
@@ -16,6 +18,15 @@
 
     // Capture URL params immediately before Gemini's router can strip them.
     const params = new URLSearchParams(window.location.search);
+    const aioParam = params.get(PARAM_TRIGGER);
+    const isExtensionLaunch =
+        params.has(PARAM_TRIGGER) &&
+        aioParam !== null &&
+        aioParam.toLowerCase() !== 'false' &&
+        aioParam !== '0';
+
+    if (!isExtensionLaunch) return;
+
     let promptText = params.get(PARAM_PROMPT_1) || params.get(PARAM_PROMPT_2);
     const tempParam = params.get(PARAM_TEMP_CHAT);
     const isTempModeRequested =
@@ -23,18 +34,12 @@
         tempParam !== null &&
         tempParam.toLowerCase() !== 'false' &&
         tempParam !== '0';
-    const isExtensionLaunch =
-        params.has(PARAM_PROMPT_1) ||
-        params.has(PARAM_PROMPT_2) ||
-        params.has(PARAM_TEMP_CHAT);
 
-    if (!isExtensionLaunch) return;
-
-    // Ignore bare search-engine keywords (`ge` / `gem`) so we just clear & focus input.
+    // Ignore bare search-engine keywords (`ge` / `gt`) so we just clear & focus input.
     if (promptText !== null) {
         const trimmed = promptText.trim();
         const textLower = trimmed.toLowerCase();
-        if (!trimmed || textLower === 'ge' || textLower === 'gem') {
+        if (!trimmed || textLower === 'ge' || textLower === 'gt') {
             promptText = null;
         }
     }
@@ -62,6 +67,7 @@
     let tempClickTime = 0;
     let isClearing = false;
     let bareClear = null;
+    let cleanupLaunch = null;
 
     function isVisible(el) {
         if (!el || !el.isConnected) return false;
@@ -168,6 +174,9 @@
         if (tempBtn && tempBtn.getAttribute('aria-pressed') === 'true') {
             return true;
         }
+        if (tempBtn && /turn off/i.test(tempBtn.getAttribute('aria-label') || '')) {
+            return true;
+        }
         return Boolean(document.querySelector('[data-test-id="temporary-chat-zero-state"]'));
     }
 
@@ -183,7 +192,7 @@
     }
 
     function startBareClear(initialBox) {
-        // Bare launch (`gem` / `ge`): clear any leftover or late-restored draft as
+        // Bare launch (`ge` / `gt`): clear any leftover or late-restored draft as
         // early as possible, cancelling immediately on the first trusted user input.
         let stopped = false;
         let activeBox = initialBox;
@@ -268,7 +277,7 @@
     function fillAndSubmitGeminiInput() {
         if (hasInjected) return true;
 
-        // Bare `ge` doesn't submit anything and shares the same prompt box, so clear
+        // Bare `gt` doesn't submit anything and shares the same prompt box, so clear
         // any leftover draft as soon as the box mounts instead of waiting for temp chat.
         if (isTempModeRequested && !hasToggledTemp && !promptText && !bareClear) {
             const earlyBox = findInputBox();
@@ -296,7 +305,6 @@
                 }
             } else if (tempBtn) {
                 const elapsed = tempClickTime ? Date.now() - tempClickTime : 0;
-                const hasAriaPressed = tempBtn.getAttribute('aria-pressed') !== null;
 
                 if (tempClickAttempts === 0) {
                     tempClickAttempts = 1;
@@ -306,19 +314,14 @@
                 }
 
                 // Retry once if the initial click fired before hydration bound its handler.
-                if (tempClickAttempts === 1 && hasAriaPressed && elapsed >= TEMP_RETRY_DELAY) {
+                if (tempClickAttempts === 1 && elapsed >= TEMP_RETRY_DELAY) {
                     tempClickAttempts = 2;
                     tempClickTime = Date.now();
                     tempBtn.click();
                     return false;
                 }
 
-                // Legacy fallback when the button exposes no aria-pressed state.
-                if (!hasAriaPressed && elapsed >= TEMP_RETRY_DELAY) {
-                    hasToggledTemp = true;
-                } else {
-                    return false;
-                }
+                return false;
             } else {
                 // On narrow viewports where the temp button is inside a collapsed sidebar.
                 if (!hasTriedSidebar && Date.now() - startTime >= 450) {
@@ -343,12 +346,18 @@
         if (!targetBox) return false;
 
         // --- INPUT FOCUS, DIRECT REPLACE (QUERIES), OR REACTIVE CLEAR (BARE) ---
-        hasInjected = true;
         targetBox.focus();
 
         if (promptText) {
             document.execCommand('selectAll', false, null);
-            document.execCommand('insertText', false, promptText);
+            const inserted = document.execCommand('insertText', false, promptText);
+            const boxText = 'value' in targetBox ? targetBox.value : targetBox.textContent || '';
+            if (!inserted && !boxText.includes(promptText.trim())) {
+                return false;
+            }
+
+            hasInjected = true;
+            if (cleanupLaunch) cleanupLaunch();
             targetBox.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
 
             setTimeout(() => {
@@ -358,18 +367,29 @@
 
                 setTimeout(() => {
                     if (!hasText(targetBox)) return;
-                    const sendButton = document.querySelector(
+                    const sendButtons = document.querySelectorAll(
                         'button[data-test-id*="send"], button[aria-label*="send" i], button[aria-label*="submit" i]'
                     );
-                    if (sendButton && !sendButton.disabled && sendButton.getAttribute('aria-disabled') !== 'true') {
-                        sendButton.click();
+                    for (const sendButton of sendButtons) {
+                        if (
+                            isVisible(sendButton) &&
+                            !sendButton.disabled &&
+                            sendButton.getAttribute('aria-disabled') !== 'true'
+                        ) {
+                            sendButton.click();
+                            break;
+                        }
                     }
                 }, 150);
             }, 125);
-        } else if (bareClear) {
-            bareClear.attemptClear();
         } else {
-            bareClear = startBareClear(targetBox);
+            hasInjected = true;
+            if (cleanupLaunch) cleanupLaunch();
+            if (bareClear) {
+                bareClear.attemptClear();
+            } else {
+                bareClear = startBareClear(targetBox);
+            }
         }
 
         return true;
@@ -381,11 +401,18 @@
 
         let intervalId = null;
         const observer = new MutationObserver(() => {
-            if (fillAndSubmitGeminiInput()) {
-                observer.disconnect();
-                if (intervalId) clearInterval(intervalId);
+            if (fillAndSubmitGeminiInput() && cleanupLaunch) {
+                cleanupLaunch();
             }
         });
+
+        cleanupLaunch = () => {
+            observer.disconnect();
+            if (intervalId) {
+                clearInterval(intervalId);
+                intervalId = null;
+            }
+        };
 
         observer.observe(document.body, {
             childList: true,
@@ -398,14 +425,12 @@
         intervalId = setInterval(() => {
             attempts++;
             if (fillAndSubmitGeminiInput() || attempts > 30) {
-                clearInterval(intervalId);
-                observer.disconnect();
+                if (cleanupLaunch) cleanupLaunch();
             }
         }, 300);
 
-        if (fillAndSubmitGeminiInput()) {
-            observer.disconnect();
-            clearInterval(intervalId);
+        if (fillAndSubmitGeminiInput() && cleanupLaunch) {
+            cleanupLaunch();
         }
     }
 

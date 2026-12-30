@@ -1,14 +1,25 @@
 {
   "manifest_version": 3,
-  "name": "Gemini Search Engine",
-  "version": "0.1",
-  "description": "Purpose is to make it so that you can use gemini as a search engine. For more information on how to use it, look at the readme",
-  "author": "Me",
+  "name": "AI Omnibox",
+  "version": "0.1.0",
+  "description": "Prompt AI chat apps straight from your browser's address bar using custom search shortcuts, including Temporary Chat.",
+  "author": "justallan",
+  "homepage_url": "https://github.com/justallan/ai-omnibox",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "AI Omnibox",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "content_scripts": [
     {
@@ -16,5 +27,14 @@
       "js": ["content.js"],
       "run_at": "document_start"
     }
-  ]
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ai-omnibox@justallan.github.io",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
 }
