@@ -4,9 +4,7 @@ A lightweight, zero-dependency browser extension for Chrome/Chromium and Firefox
 
 Type `ge <your question>` in the address bar and it opens [Google Gemini](https://gemini.google.com/), drops your prompt in, and sends it. Use `gt <your question>` to do the same thing in a Temporary Chat.
 
-<!-- Demo GIF: record a short clip, save it as assets/demo.gif (exclude assets/ when zipping for store uploads), or drag-and-drop an MP4/GIF directly into GitHub's README editor, then uncomment:
-![AI Omnibox demo](assets/demo.gif)
--->
+<img width="1200" height="680" alt="demo" src="https://github.com/user-attachments/assets/4ff998a2-eba1-4020-977e-9a0f5b9a1951" />
 
 ## Install
 
