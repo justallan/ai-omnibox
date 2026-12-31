@@ -69,6 +69,40 @@
     let bareClear = null;
     let cleanupLaunch = null;
 
+    function createFrameScheduler(fn) {
+        let rafId = null;
+        let timerId = null;
+
+        const isScheduled = () => rafId !== null || timerId !== null;
+
+        const schedule = () => {
+            if (isScheduled()) return;
+            const run = () => {
+                rafId = null;
+                timerId = null;
+                fn();
+            };
+            if (document.hidden) {
+                timerId = setTimeout(run, 50);
+            } else {
+                rafId = requestAnimationFrame(run);
+            }
+        };
+
+        const cancel = () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+        };
+
+        return { schedule, cancel, isScheduled };
+    }
+
     function isVisible(el) {
         if (!el || !el.isConnected) return false;
         const rect = el.getBoundingClientRect();
@@ -234,20 +268,25 @@
             });
         };
 
+        const clearScheduler = createFrameScheduler(() => {
+            if (!stopped) attemptClear(true);
+        });
+
         const draftObserver = new MutationObserver((mutations) => {
-            if (stopped) return;
+            if (stopped || clearScheduler.isScheduled()) return;
             const boxTouched =
                 !activeBox ||
                 !activeBox.isConnected ||
                 mutations.some((m) => activeBox.contains(m.target));
             if (!boxTouched) return;
-            attemptClear(true);
+            clearScheduler.schedule();
         });
 
         const stopWatching = () => {
             if (stopped) return;
             stopped = true;
             draftObserver.disconnect();
+            clearScheduler.cancel();
             if (retryId) clearInterval(retryId);
             if (windowTimeoutId) clearTimeout(windowTimeoutId);
             for (const evt of USER_INPUT_EVENTS) {
@@ -400,14 +439,18 @@
         startTime = Date.now();
 
         let intervalId = null;
-        const observer = new MutationObserver(() => {
+        const launchScheduler = createFrameScheduler(() => {
             if (fillAndSubmitGeminiInput() && cleanupLaunch) {
                 cleanupLaunch();
             }
         });
+        const observer = new MutationObserver(() => {
+            launchScheduler.schedule();
+        });
 
         cleanupLaunch = () => {
             observer.disconnect();
+            launchScheduler.cancel();
             if (intervalId) {
                 clearInterval(intervalId);
                 intervalId = null;

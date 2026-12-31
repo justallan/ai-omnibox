@@ -21,6 +21,7 @@ Configured in browser custom search engines:
 - `popup.html` / `popup.js` — Toolbar popup displaying setup instructions and one-click copyable shortcut URLs (no inline `<script>` for MV3 CSP compliance).
 - `icons/` — Extension icons (`16`–`128`px).
 - `scripts/package.sh` — Packages an explicit allowlist of runtime files into `dist/ai-omnibox-v<version>.zip` (gitignored via `.gitignore`), using relative paths from the repo root. Update its `FILES` array when adding new runtime files (e.g., per-provider content scripts).
+- `.github/workflows/release.yml` — Runs on pushing a `v*` tag: validates JS/manifest syntax, checks that the tag matches `manifest.json`'s `version`, runs `./scripts/package.sh`, and creates a GitHub Release with `dist/*.zip` attached. To publish a new release, bump `version` in `manifest.json`, commit, tag `v<version>`, and push the tag.
 - `README.md` — User-facing setup instructions and roadmap.
 - `LICENSE` — MIT license.
 
@@ -55,7 +56,8 @@ Keep these in mind before modifying `content.js`—they have all been verified a
 
 ## Coding Preferences & Constraints
 
-- **Keep it small and readable**: Vanilla JavaScript only, no external dependencies, no build tooling, and avoid unnecessary defensive bloat.
+- **Prioritize resilience and cross-browser compatibility (Chrome + Firefox)**: Treat working reliably across both Chrome/Chromium and Firefox—and surviving minor upstream DOM/routing tweaks on target sites—as top priorities (while acknowledging major upstream rewrites may still require updates). Avoid brittle optimizations that trade away resilience—for example, don't narrow `startBareClear()`'s `MutationObserver` from `document.body` to a single editor element that Gemini may detach or replace mid-hydration, and don't strip working fallbacks in favor of a single fragile DOM assumption.
+- **Keep it small, simple, and targeted**: Vanilla JavaScript only, no external dependencies, no build tooling, and avoid unnecessary bloat or overcomplication—prefer small, simple, targeted fixes over heavy abstractions or speculative workarounds.
 - **Prefer durable selectors and standard DOM APIs**: Prioritize `data-test-id`, `aria-*`, and `role` attributes over generated atomic CSS classes (e.g., `x1n2onr6 ...`, which change frequently).
 - **Preserve smoothness**: Query flows (`ge <query>`, `gt <query>`) should replace text directly in one step (no visible delete pause); temp chat should be clicked as soon as its button mounts rather than waiting for the rest of the page.
 
